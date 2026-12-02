@@ -43,3 +43,9 @@ email:
     - "user1@example.local"
     - "user2@example.local"
   subject_prefix: "[Дайджест ЕСКС: СМЭВ / НСУД / ЕСНСИ]"
+
+logging:
+  level: "INFO"
+  log_file: "./logs/digest_service.log"
+  max_bytes: 1048576   # 1 МБ
+  backup_count: 5      # хранить до 5 архивных файлов (.1 .. .5)

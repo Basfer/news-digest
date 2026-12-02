@@ -1,25 +1,24 @@
 import argparse
 import hashlib
+import html
 import json
 import logging
+from logging.handlers import RotatingFileHandler
 import os
+import re
 import smtplib
 import sqlite3
 from datetime import datetime, timezone
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from urllib.parse import urljoin, urlparse, parse_qs
+from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import yaml
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(message)s",
-)
 logger = logging.getLogger("smev_digest")
 
 SYSTEM_PROMPT = """Ты формируешь еженедельный информационный дайджест по новостям портала info.gosuslugi.ru.
@@ -31,6 +30,42 @@ SYSTEM_PROMPT = """Ты формируешь еженедельный инфор
    - Краткое описание (1–3 предложения по сути новости, с сохранением дат, версий и номеров, если они есть в тексте)
    - Ссылку на источник
 4. Отвечай на русском языке в аккуратном Markdown."""
+
+
+def setup_logging(cfg_logging: dict | None) -> None:
+    cfg = cfg_logging or {}
+    level_name = str(cfg.get("level", "INFO")).upper()
+    level = getattr(logging, level_name, logging.INFO)
+
+    log_file = str(cfg.get("log_file", "./logs/digest_service.log"))
+    max_bytes = int(cfg.get("max_bytes", 1_048_576))
+    backup_count = int(cfg.get("backup_count", 5))
+
+    Path(log_file).parent.mkdir(parents=True, exist_ok=True)
+
+    formatter = logging.Formatter(
+        "%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    logger.setLevel(level)
+    logger.handlers.clear()
+    logger.propagate = False
+
+    console_handler = logging.StreamHandler()
+    console_handler.setLevel(level)
+    console_handler.setFormatter(formatter)
+    logger.addHandler(console_handler)
+
+    file_handler = RotatingFileHandler(
+        log_file,
+        maxBytes=max_bytes,
+        backupCount=backup_count,
+        encoding="utf-8",
+    )
+    file_handler.setLevel(level)
+    file_handler.setFormatter(formatter)
+    logger.addHandler(file_handler)
 
 
 def init_db(db_path: str) -> sqlite3.Connection:
@@ -73,16 +108,15 @@ def make_news_hash(section_name: str, url: str, title: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def extract_news_from_html(html: str, base_url: str) -> list[dict]:
+def extract_news_from_html(html_text: str, base_url: str) -> list[dict]:
     """
     Извлекает ссылки на новости и краткий текст из HTML страницы раздела.
     При изменении верстки info.gosuslugi.ru скорректируйте селекторы в этой функции.
     """
-    soup = BeautifulSoup(html, "html.parser")
+    soup = BeautifulSoup(html_text, "html.parser")
     results: list[dict] = []
     seen_urls: set[str] = set()
 
-    # Ищем ссылки на конкретные новости/материалы внутри раздела новостей
     for anchor in soup.find_all("a", href=True):
         href = anchor["href"].strip()
         full_url = urljoin(base_url, href)
@@ -90,7 +124,6 @@ def extract_news_from_html(html: str, base_url: str) -> list[dict]:
 
         if "info.gosuslugi.ru" not in parsed.netloc:
             continue
-        # Отсекаем служебные ссылки, пагинацию и корни разделов
         if "/news/section/" in parsed.path or parsed.path.rstrip("/") == "/news":
             continue
         if "/news/" not in parsed.path and "/articles/" not in parsed.path:
@@ -100,7 +133,6 @@ def extract_news_from_html(html: str, base_url: str) -> list[dict]:
         if len(title) < 8:
             continue
 
-        # Пытаемся взять краткий текст из родительского блока карточки
         card = anchor.find_parent(["article", "li", "div"])
         snippet = ""
         if card:
@@ -242,7 +274,156 @@ def generate_digest(cfg_llm: dict, sections_order: list[str], new_items: list[di
     raise ValueError(f"Неподдерживаемый llm.provider: {provider}. Используйте 'ollama' или 'cloud'.")
 
 
-def send_email(cfg_email: dict, subject: str, body_text: str) -> None:
+def _format_inline_html(text: str) -> str:
+    """Экранирует текст и безопасно превращает [текст](url), **жирный** и голые ссылки в HTML."""
+    placeholders: list[str] = []
+
+    def _stash_link(match: re.Match) -> str:
+        label = html.escape(match.group(1).strip())
+        href = match.group(2).strip()
+        if not re.match(r"^https?://", href, flags=re.IGNORECASE):
+            return html.escape(match.group(0))
+        safe_href = html.escape(href, quote=True)
+        tag = (
+            f'<a href="{safe_href}" target="_blank" rel="noopener noreferrer" '
+            f'style="color:#0b57d0;text-decoration:none;word-break:break-word;">{label}</a>'
+        )
+        placeholders.append(tag)
+        return f"@@LINK{len(placeholders) - 1}@@"
+
+    working = re.sub(r"\[([^\]]+)\]\((https?://[^\s)]+)\)", _stash_link, text)
+
+    parts = re.split(r"(\*\*[^*]+\*\*)", working)
+    rendered_parts: list[str] = []
+    for part in parts:
+        if part.startswith("**") and part.endswith("**") and len(part) > 4:
+            rendered_parts.append(f"<strong>{html.escape(part[2:-2])}</strong>")
+        else:
+            escaped = html.escape(part)
+            escaped = re.sub(
+                r"(https?://[^\s<]+)",
+                lambda m: (
+                    f'<a href="{html.escape(m.group(1), quote=True)}" target="_blank" '
+                    f'rel="noopener noreferrer" style="color:#0b57d0;text-decoration:none;'
+                    f'word-break:break-word;">{html.escape(m.group(1))}</a>'
+                ),
+                escaped,
+            )
+            rendered_parts.append(escaped)
+
+    result = "".join(rendered_parts)
+    for idx, tag in enumerate(placeholders):
+        result = result.replace(f"@@LINK{idx}@@", tag)
+    return result
+
+
+def build_digest_html(subject: str, digest_markdown: str, new_items_count: int) -> str:
+    """Собирает HTML-версию письма с inline-стилями для почтовых клиентов."""
+    blocks_html: list[str] = []
+    list_items: list[str] = []
+
+    def _flush_list() -> None:
+        nonlocal list_items
+        if list_items:
+            items_joined = "".join(
+                f'<li style="margin:0 0 6px 0;line-height:1.5;">{item}</li>'
+                for item in list_items
+            )
+            blocks_html.append(
+                f'<ul style="margin:8px 0 14px 0;padding-left:20px;color:#1f2937;">{items_joined}</ul>'
+            )
+            list_items = []
+
+    for raw_line in digest_markdown.splitlines():
+        line = raw_line.strip()
+        if not line:
+            _flush_list()
+            continue
+
+        if line in {"---", "***", "___"}:
+            _flush_list()
+            blocks_html.append(
+                '<hr style="border:none;border-top:1px solid #e5e7eb;margin:18px 0;">'
+            )
+            continue
+
+        heading_match = re.match(r"^(#{1,4})\s+(.+)$", line)
+        if heading_match:
+            _flush_list()
+            level = len(heading_match.group(1))
+            heading_text = _format_inline_html(heading_match.group(2))
+            if level <= 2:
+                blocks_html.append(
+                    f'<h2 style="margin:20px 0 10px 0;padding:8px 12px;background:#f3f6fb;'
+                    f'border-left:4px solid #0b57d0;color:#111827;font-size:16px;'
+                    f'line-height:1.35;border-radius:0 4px 4px 0;">{heading_text}</h2>'
+                )
+            else:
+                blocks_html.append(
+                    f'<h3 style="margin:14px 0 6px 0;color:#111827;font-size:14px;'
+                    f'line-height:1.4;">{heading_text}</h3>'
+                )
+            continue
+
+        bullet_match = re.match(r"^[-*+]\s+(.+)$", line)
+        if bullet_match:
+            list_items.append(_format_inline_html(bullet_match.group(1)))
+            continue
+
+        _flush_list()
+        is_empty_notice = "новых публикаций нет" in line.lower()
+        p_style = (
+            "margin:6px 0 14px 0;color:#6b7280;font-style:italic;font-size:14px;line-height:1.5;"
+            if is_empty_notice
+            else "margin:6px 0 12px 0;color:#1f2937;font-size:14px;line-height:1.55;"
+        )
+        blocks_html.append(f'<p style="{p_style}">{_format_inline_html(line)}</p>')
+
+    _flush_list()
+    body_content = "\n".join(blocks_html) if blocks_html else (
+        '<p style="margin:0;color:#6b7280;font-size:14px;">Нет данных для отображения.</p>'
+    )
+
+    safe_subject = html.escape(subject)
+    return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{safe_subject}</title>
+</head>
+<body style="margin:0;padding:0;background-color:#f4f6f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f4f6f9;padding:24px 12px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="680" cellspacing="0" cellpadding="0" style="max-width:680px;width:100%;background-color:#ffffff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;">
+          <tr>
+            <td style="background-color:#1e3a8a;padding:18px 24px;color:#ffffff;">
+              <div style="font-size:17px;font-weight:700;line-height:1.35;">{safe_subject}</div>
+              <div style="font-size:12px;color:#dbeafe;margin-top:4px;">
+                Новых публикаций за период: {new_items_count} · Источник: info.gosuslugi.ru/news/
+              </div>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:20px 24px;">
+              {body_content}
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#f9fafb;padding:12px 24px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
+              Автоматическая рассылка дайджеста новостей (СМЭВ 3, ЕИП НСУД, ЕСНСИ, СМЭВ 4). Сводка сформирована без аналитики.
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>"""
+
+
+def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) -> None:
     if not cfg_email.get("enabled", False):
         logger.info("Отправка email отключена в конфиге (email.enabled: false).")
         return
@@ -264,6 +445,7 @@ def send_email(cfg_email: dict, subject: str, body_text: str) -> None:
     msg["From"] = sender
     msg["To"] = ", ".join(recipients)
     msg.attach(MIMEText(body_text, "plain", "utf-8"))
+    msg.attach(MIMEText(body_html, "html", "utf-8"))
 
     with smtplib.SMTP(smtp_host, smtp_port, timeout=30) as server:
         if use_tls:
@@ -277,6 +459,9 @@ def run(config_path: str, dry_run: bool = False) -> None:
     load_dotenv()
     with open(config_path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+
+    setup_logging(cfg.get("logging"))
+    logger.info("Старт запуска (dry_run=%s, config=%s)", dry_run, config_path)
 
     conn = init_db(cfg["storage"]["db_path"])
     started_at = datetime.now(timezone.utc).isoformat()
@@ -349,6 +534,7 @@ def run(config_path: str, dry_run: bool = False) -> None:
         date_str = datetime.now().strftime("%Y-%m-%d")
         prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
         subject = f"{prefix} {date_str}"
+        digest_html = build_digest_html(subject, digest_text, len(new_items))
 
         print("\n" + "=" * 60)
         print(subject)
@@ -358,9 +544,10 @@ def run(config_path: str, dry_run: bool = False) -> None:
 
         email_sent = 0
         if not dry_run:
-            send_email(cfg["email"], subject, digest_text)
+            send_email(cfg["email"], subject, digest_text, digest_html)
             if cfg.get("email", {}).get("enabled", False):
                 email_sent = 1
+                logger.info("Письмо отправлено получателям: %s", ", ".join(cfg["email"].get("recipients") or []))
                 for item in new_items:
                     conn.execute(
                         "UPDATE news_items SET sent_in_digest = 1 WHERE news_hash = ?",
@@ -378,6 +565,7 @@ def run(config_path: str, dry_run: bool = False) -> None:
             (finished_at, model_used, len(new_items), email_sent, run_id),
         )
         conn.commit()
+        logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", run_id, len(new_items), email_sent)
 
     except Exception as exc:
         logger.exception("Ошибка выполнения дайджеста: %s", exc)
