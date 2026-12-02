@@ -1,0 +1,45 @@
+sections:
+  - name: "СМЭВ 3"
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_3/"
+  - name: "ЕИП НСУД"
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%98%D0%9F_%D0%9D%D0%A1%D0%A3%D0%94/"
+  - name: "ЕСНСИ"
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%A1%D0%9D%D0%A1%D0%98/"
+  - name: "СМЭВ 4"
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_4/"
+
+max_pages_per_section: 3
+request_timeout_sec: 20
+
+storage:
+  db_path: "./news_digest.db"
+
+llm:
+  # Выбор провайдера: "ollama" или "cloud"
+  provider: "ollama"
+  temperature: 0.1
+
+  ollama:
+    base_url: "http://127.0.0.1:11434"
+    model: "qwen2.5:14b"
+    timeout_sec: 180
+
+  cloud:
+    # Любой OpenAI-совместимый endpoint (/v1/chat/completions)
+    base_url: "https://api.openai.com/v1"
+    model: "gpt-4o-mini"
+    api_key_env: "CLOUD_LLM_API_KEY"
+    timeout_sec: 60
+
+email:
+  enabled: true
+  smtp_host: "smtp.example.local"
+  smtp_port: 587
+  use_tls: true
+  username_env: "SMTP_USERNAME"
+  password_env: "SMTP_PASSWORD"
+  sender: "smev-digest@example.local"
+  recipients:
+    - "user1@example.local"
+    - "user2@example.local"
+  subject_prefix: "[Дайджест ЕСКС: СМЭВ / НСУД / ЕСНСИ]"
