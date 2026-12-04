@@ -1,0 +1,89 @@
+sections:
+  - name: "СМЭВ 3"
+    desc: "СМЭВ 3: Важная информация"
+    priority: 1
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_3/?news_type=583"
+  - name: "СМЭВ 3"
+    desc: "СМЭВ 3: Теxработы"
+    priority: 2
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_3/?news_type=582"
+  - name: "СМЭВ 3"
+    desc: "СМЭВ 3: Нормативная информация"
+    priority: 3
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_3/?news_type=584"
+  - name: "ЕИП НСУД"
+    desc: "ЕИП НСУД: Важная информация"
+    priority: 1
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%98%D0%9F_%D0%9D%D0%A1%D0%A3%D0%94/?news_type=583"
+  - name: "ЕИП НСУД"
+    desc: "ЕИП НСУД: Теxработы"
+    priority: 2
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%98%D0%9F_%D0%9D%D0%A1%D0%A3%D0%94/?news_type=582"
+  - name: "ЕИП НСУД"
+    desc: "ЕИП НСУД: Нормативная информация"
+    priority: 3
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%98%D0%9F_%D0%9D%D0%A1%D0%A3%D0%94/?news_type=584"
+  - name: "ЕСНСИ"
+    desc: "ЕСНСИ: Важная информация"
+    priority: 1
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%A1%D0%9D%D0%A1%D0%98/?news_type=583"
+  - name: "ЕСНСИ"
+    desc: "ЕСНСИ: Теxработы"
+    priority: 2
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%A1%D0%9D%D0%A1%D0%98/?news_type=582"
+  - name: "ЕСНСИ"
+    desc: "ЕСНСИ: Нормативная информация"
+    priority: 3
+    url: "https://info.gosuslugi.ru/news/section/%D0%95%D0%A1%D0%9D%D0%A1%D0%98/?news_type=584"
+  - name: "СМЭВ 4"
+    desc: "СМЭВ 4: Важная информация"
+    priority: 1
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_4/?news_type=583"
+  - name: "СМЭВ 4"
+    desc: "СМЭВ 4: Теxработы"
+    priority: 2
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_4/?news_type=582"
+  - name: "СМЭВ 4"
+    desc: "СМЭВ 4: Нормативная информация"
+    priority: 3
+    url: "https://info.gosuslugi.ru/news/section/%D0%A1%D0%9C%D0%AD%D0%92_4/?news_type=584"
+
+max_pages_per_section: 1
+request_timeout_sec: 30
+
+storage:
+  db_path: "./news_digest.db"
+
+llm:
+  # Выбор провайдера: "ollama" или "cloud"
+  provider: "cloud"
+  temperature: 0.1
+
+  ollama:
+    base_url: "http://127.0.0.1:11434"
+    model: "qwen2.5:14b"
+    timeout_sec: 180
+
+  cloud:
+    # Любой OpenAI-совместимый endpoint (/v1/chat/completions)
+    base_url: "$LLM_BASE_URL"
+    model: "$LLM_MODEL"
+    api_key: "$CLOUD_LLM_API_KEY"
+    timeout_sec: 360
+
+email:
+  enabled: true
+  smtp_host: "$SMTP_HOST"
+  smtp_port: $SMTP_PORT
+  use_tls: true
+  username: "$SMTP_USERNAME"
+  password: "$SMTP_PASSWORD"
+  sender: "$MAIL_SENDER"
+  recipients: "$MAIL_RECIPIENTS"
+  subject_prefix: "[Дайджест ЕСКС]"
+
+logging:
+  level: "DEBUG"
+  log_file: "./logs/digest_service.log"
+  max_bytes: 1048576   # 1 МБ
+  backup_count: 5      # хранить до 5 архивных файлов (.1 .. .5)
