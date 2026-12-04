@@ -17,19 +17,23 @@ from urllib.parse import parse_qs, urljoin, urlparse
 import httpx
 import yaml
 from bs4 import BeautifulSoup
+from click import group
 from dotenv import load_dotenv
+
+from operator import itemgetter
+
+from yaml import full_load
 
 logger = logging.getLogger("smev_digest")
 
-SYSTEM_PROMPT = """Ты формируешь еженедельный информационный дайджест по новостям портала info.gosuslugi.ru.
-Правила:
-1. Используй ТОЛЬКО переданные в входных данных новости. Не выдумывай факты и не добавляй аналитику, оценки влияния или рекомендации.
-2. Сгруппируй новости строго по указанным разделам. Если по разделу нет новых новостей — напиши: "Новых публикаций нет."
-3. Для каждой новой новости выведи:
-   - Заголовок (точно по источнику или максимально близко)
-   - Краткое описание (1–3 предложения по сути новости, с сохранением дат, версий и номеров, если они есть в тексте)
-   - Ссылку на источник
-4. Отвечай на русском языке в аккуратном Markdown."""
+SYSTEM_PROMPT = """Ты формируешь информационный дайджест по официальным новостям портала info.gosuslugi.ru. Правила:
+1. Используй ТОЛЬКО переданные во входных данных новости. Не выдумывай факты и не добавляй аналитику, оценки влияния или рекомендации. Не добавляй никаких заголовков, выводов, итогов и тому подобное.
+2. Однотипные новости группируй вместе в одну запись, с обязательным сохранением и перечислением всех деталей.
+   Для каждой записи выведи:
+   - Заголовок H3 (точно по источнику или максимально близко, если он соответствует тексту и не является общей фразой; иначе - сформулируй заголовок по тексту новости)
+   - Краткое описание (1–3 предложения по сути новости, менее формальным языком, с сохранением дат, версий и номеров, если они есть в тексте; ключевую информацию выделяй жирным шрифтом, критичную -красным цветом).
+         
+3. Отвечай на русском языке в аккуратном Markdown."""
 
 
 def setup_logging(cfg_logging: dict | None) -> None:
@@ -70,20 +74,7 @@ def setup_logging(cfg_logging: dict | None) -> None:
 
 def init_db(db_path: str) -> sqlite3.Connection:
     Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS news_items (
-            news_hash TEXT PRIMARY KEY,
-            section_name TEXT NOT NULL,
-            title TEXT NOT NULL,
-            url TEXT NOT NULL,
-            summary_raw TEXT,
-            first_seen_at TEXT NOT NULL,
-            sent_in_digest INTEGER NOT NULL DEFAULT 0
-        )
-        """
-    )
+    conn = sqlite3.connect(db_path, autocommit=True)
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS digest_runs (
@@ -99,6 +90,23 @@ def init_db(db_path: str) -> sqlite3.Connection:
         )
         """
     )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS news_items (
+            news_hash TEXT NOT NULL,
+            category TEXT NOT NULL,
+            section_name TEXT,
+            section_url TEXT,
+            title TEXT NOT NULL,
+            summary_raw TEXT,
+            url TEXT,
+            first_seen_at TEXT NOT NULL,
+            digest_id INTEGER,
+            CONSTRAINT NEWS_ITEMS_PK PRIMARY KEY (news_hash),
+            CONSTRAINT news_items_digest_runs_FK FOREIGN KEY (digest_id) REFERENCES digest_runs(id) ON DELETE SET NULL ON UPDATE CASCADE
+        )
+        """
+    )
     conn.commit()
     return conn
 
@@ -108,66 +116,46 @@ def make_news_hash(section_name: str, url: str, title: str) -> str:
     return hashlib.sha256(raw).hexdigest()
 
 
-def extract_news_from_html(html_text: str, base_url: str) -> list[dict]:
-    """
-    Извлекает ссылки на новости и краткий текст из HTML страницы раздела.
-    При изменении верстки info.gosuslugi.ru скорректируйте селекторы в этой функции.
-    """
-    soup = BeautifulSoup(html_text, "html.parser")
-    results: list[dict] = []
-    seen_urls: set[str] = set()
+def extract_news_from_html(html: str) -> list[dict]:
+    soup = BeautifulSoup(html, "html.parser")
+    news_list = soup.find("div", id="news-list", class_="news-list")
+    if not news_list:
+        return []
 
-    for anchor in soup.find_all("a", href=True):
-        href = anchor["href"].strip()
-        full_url = urljoin(base_url, href)
-        parsed = urlparse(full_url)
+    items = []
+    for block in news_list.find_all("div", class_="news-item", recursive=False):
+        item_id = block.get("id", "")
+        title_el = block.find("div", class_="news-item-title")
+        date_el = block.find("div", class_="news-item-date")
+        txt_el = block.find("div", class_="news-item-txt")
+        pinned_el = block.find("img", class_="pinned")
 
-        if "info.gosuslugi.ru" not in parsed.netloc:
-            continue
-        if "/news/section/" in parsed.path or parsed.path.rstrip("/") == "/news":
-            continue
-        if "/news/" not in parsed.path and "/articles/" not in parsed.path:
-            continue
-
-        title = " ".join(anchor.get_text(" ", strip=True).split())
-        if len(title) < 8:
-            continue
-
-        card = anchor.find_parent(["article", "li", "div"])
-        snippet = ""
-        if card:
-            card_text = " ".join(card.get_text(" ", strip=True).split())
-            if card_text and card_text != title:
-                snippet = card_text[:600]
-
-        clean_url = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-        if parsed.query:
-            qs = parse_qs(parsed.query)
-            if "page" in qs and len(qs) == 1:
-                continue
-            clean_url = f"{clean_url}?{parsed.query}"
-
-        if clean_url in seen_urls:
-            continue
-        seen_urls.add(clean_url)
-
-        results.append(
+        links = txt_el.find_all("a", href=True) if txt_el else []
+        attachments = [
             {
-                "title": title,
-                "url": clean_url,
-                "snippet": snippet,
+                "text": a.get_text(strip=True),
+                "title": a.get("title", "").strip(),
+                "href": a["href"].strip(),
+            }
+            for a in links
+        ]
+
+        items.append(
+            {
+                "id": item_id,
+                "title": title_el.get_text(strip=True) if title_el else "",
+                "date": date_el.get_text(strip=True) if date_el else "",
+                "url": links[0]["href"].strip() if links else "",
+                "snippet": txt_el.get_text(" ", strip=True) if txt_el else "",
+                "attachments": attachments,
+                "is_pinned": pinned_el is not None,
             }
         )
 
-    return results
+    return items
 
 
-def fetch_section_news(
-    client: httpx.Client,
-    section_name: str,
-    section_url: str,
-    max_pages: int,
-) -> list[dict]:
+def fetch_section_news(client: httpx.Client, section_name: str, section_url: str, max_pages: int) -> list[dict]:
     collected: list[dict] = []
     seen_in_run: set[str] = set()
 
@@ -177,17 +165,18 @@ def fetch_section_news(
         resp = client.get(url)
         resp.raise_for_status()
 
-        items = extract_news_from_html(resp.text, str(resp.url))
+        items = extract_news_from_html(resp.text)
         added_on_page = 0
         for item in items:
-            if item["url"] in seen_in_run:
-                continue
-            seen_in_run.add(item["url"])
+            # if item["url"] in seen_in_run:
+            #     continue
+            # seen_in_run.add(item["url"])
             collected.append(
                 {
                     "section": section_name,
+                    "section_url": url.split('?', 1)[0],
                     "title": item["title"],
-                    "url": item["url"],
+                    "id": item["id"],
                     "snippet": item["snippet"],
                 }
             )
@@ -219,10 +208,9 @@ def call_ollama(cfg_ollama: dict, temperature: float, prompt: str) -> str:
 
 
 def call_cloud_llm(cfg_cloud: dict, temperature: float, prompt: str) -> str:
-    api_key_env = cfg_cloud.get("api_key_env", "CLOUD_LLM_API_KEY")
-    api_key = os.getenv(api_key_env, "").strip()
+    api_key = cfg_cloud.get("api_key")
     if not api_key:
-        raise RuntimeError(f"Не задан API-ключ в переменной окружения {api_key_env}")
+        raise RuntimeError(f"Не задан API-ключ в переменной окружения CLOUD_LLM_API_KEY")
 
     url = f"{cfg_cloud['base_url'].rstrip('/')}/chat/completions"
     headers = {
@@ -245,22 +233,11 @@ def call_cloud_llm(cfg_cloud: dict, temperature: float, prompt: str) -> str:
         return data["choices"][0]["message"]["content"].strip()
 
 
-def generate_digest(cfg_llm: dict, sections_order: list[str], new_items: list[dict]) -> tuple[str, str]:
+def generate_digest(cfg_llm: dict, new_items: list[dict]) -> tuple[str, str]:
     provider = cfg_llm["provider"].strip().lower()
     temperature = float(cfg_llm.get("temperature", 0.1))
-
-    grouped: dict[str, list[dict]] = {sec: [] for sec in sections_order}
-    for item in new_items:
-        grouped.setdefault(item["section"], []).append(item)
-
-    user_payload = json.dumps(grouped, ensure_ascii=False, indent=2)
-    prompt = (
-        "Сформируй краткий дайджест по новым публикациям за период.\n"
-        "Разделы для вывода в том же порядке:\n"
-        + "\n".join(f"- {s}" for s in sections_order)
-        + "\n\nДанные по новым публикациям (JSON):\n"
-        + user_payload
-    )
+    user_payload = json.dumps(new_items, ensure_ascii=False, indent=2)
+    prompt = ("Сформируй краткий дайджест по новым публикациям (JSON):\n" + user_payload)
 
     if provider == "ollama":
         model_name = cfg_llm["ollama"]["model"]
@@ -412,7 +389,7 @@ def build_digest_html(subject: str, digest_markdown: str, new_items_count: int) 
           </tr>
           <tr>
             <td style="background-color:#f9fafb;padding:12px 24px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
-              Автоматическая рассылка дайджеста новостей (СМЭВ 3, ЕИП НСУД, ЕСНСИ, СМЭВ 4). Сводка сформирована без аналитики.
+              Автоматическая рассылка дайджеста новостей ЕСКС (СМЭВ 3, ЕИП НСУД, ЕСНСИ, СМЭВ 4)
             </td>
           </tr>
         </table>
@@ -428,7 +405,7 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
         logger.info("Отправка email отключена в конфиге (email.enabled: false).")
         return
 
-    recipients = cfg_email.get("recipients") or []
+    recipients = re.findall(r'[^,;\s]+', cfg_email.get("recipients"))
     if not recipients:
         raise RuntimeError("Список получателей email.recipients пуст.")
 
@@ -437,8 +414,8 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
     use_tls = bool(cfg_email.get("use_tls", True))
     sender = cfg_email["sender"]
 
-    username = os.getenv(cfg_email.get("username_env", "SMTP_USERNAME"), "").strip()
-    password = os.getenv(cfg_email.get("password_env", "SMTP_PASSWORD"), "").strip()
+    username = cfg_email["username"]
+    password = cfg_email["password"]
 
     msg = MIMEMultipart("alternative")
     msg["Subject"] = subject
@@ -455,105 +432,103 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
         server.sendmail(sender, recipients, msg.as_string())
 
 
-def run(config_path: str, dry_run: bool = False) -> None:
-    load_dotenv()
-    with open(config_path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
-
-    setup_logging(cfg.get("logging"))
-    logger.info("Старт запуска (dry_run=%s, config=%s)", dry_run, config_path)
-
-    conn = init_db(cfg["storage"]["db_path"])
-    started_at = datetime.now(timezone.utc).isoformat()
-    provider = cfg["llm"]["provider"].strip().lower()
-    model_used = (
-        cfg["llm"]["ollama"]["model"]
-        if provider == "ollama"
-        else cfg["llm"]["cloud"]["model"]
-    )
-
-    cur = conn.cursor()
-    cur.execute(
-        """
-        INSERT INTO digest_runs (started_at, provider, model, status)
-        VALUES (?, ?, ?, 'RUNNING')
-        """,
-        (started_at, provider, model_used),
-    )
-    run_id = cur.lastrowid
+def save_news(conn, items):
+    now_iso = datetime.now(timezone.utc).isoformat()
+    for item in items:
+        h = make_news_hash(item["section"], item["id"], item["title"])
+        res = conn.execute(
+            "SELECT 1 FROM news_items WHERE news_hash = ?", (h,)
+        ).fetchone()
+        if res is None:
+            item["hash"] = h
+            conn.execute(
+                """
+                INSERT INTO news_items
+                (news_hash, category, section_name, section_url, title, summary_raw, first_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    h,
+                    'ЕСКС',
+                    item["section"],
+                    item["section_url"],
+                    item["title"],
+                    item["snippet"],
+                    now_iso,
+                ),
+            )
     conn.commit()
 
+
+def load_config(config_path: str) -> list:
+    load_dotenv()
+    cfg = yaml.safe_load(os.path.expandvars(Path(config_path).read_text(encoding="utf-8")))
+    setup_logging(cfg.get("logging"))
+    return cfg
+
+
+def news_for_digest(conn, secname, digest_id):
+    conn.row_factory = sqlite3.Row
+    cur = conn.cursor()
+    cur.execute("UPDATE news_items SET digest_id = ? WHERE digest_id is null AND category = 'ЕСКС' AND section_name = ?"
+                "RETURNING section_name,section_url,title,summary_raw,first_seen_at",
+                (digest_id,secname))
+    return [dict(row) for row in cur.fetchall()]
+
+
+def send_digest(cfg: list, dry_run: bool = False) -> None:
     try:
-        headers = {
-            "User-Agent": "Mozilla/5.0 (compatible; SmevNewsDigestBot/1.0)"
-        }
-        timeout = float(cfg.get("request_timeout_sec", 20))
-        max_pages = int(cfg.get("max_pages_per_section", 3))
-        sections = cfg["sections"]
-        sections_order = [s["name"] for s in sections]
+        conn: sqlite3.Connection = init_db(cfg["storage"]["db_path"])
+        conn.row_factory = sqlite3.Row
+        started_at = datetime.now(timezone.utc).isoformat()
+        provider = cfg["llm"]["provider"].strip().lower()
+        model_used = (
+            cfg["llm"]["ollama"]["model"]
+            if provider == "ollama"
+            else cfg["llm"]["cloud"]["model"]
+        )
+        cur = conn.cursor()
+        cur.execute(
+            """
+            INSERT INTO digest_runs (started_at, provider, model, status)
+            VALUES (?, ?, ?, 'RUNNING')
+            RETURNING id
+            """,
+            (started_at, provider, model_used),
+        )
+        res = cur.fetchone()
+        digest_id = res['id']
 
-        fetched_all: list[dict] = []
-        with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
-            for sec in sections:
-                items = fetch_section_news(client, sec["name"], sec["url"], max_pages)
-                logger.info("Раздел '%s': найдено ссылок %d", sec["name"], len(items))
-                fetched_all.extend(items)
-
-        new_items: list[dict] = []
         now_iso = datetime.now(timezone.utc).isoformat()
-        for item in fetched_all:
-            h = make_news_hash(item["section"], item["url"], item["title"])
-            exists = conn.execute(
-                "SELECT 1 FROM news_items WHERE news_hash = ?", (h,)
-            ).fetchone()
-            if not exists:
-                item["hash"] = h
-                new_items.append(item)
-                if not dry_run:
-                    conn.execute(
-                        """
-                        INSERT INTO news_items
-                            (news_hash, section_name, title, url, summary_raw, first_seen_at, sent_in_digest)
-                        VALUES (?, ?, ?, ?, ?, ?, 0)
-                        """,
-                        (
-                            h,
-                            item["section"],
-                            item["title"],
-                            item["url"],
-                            item["snippet"],
-                            now_iso,
-                        ),
-                    )
-        if not dry_run:
-            conn.commit()
+        sections_order = set([s["name"] for s in cfg['sections']])
+        digest_text = ''
+        news_count = 0
+        for secname in sections_order:
+            new_items = news_for_digest(conn, secname, digest_id)
+            if not new_items: continue
 
-        logger.info("Новых публикаций к обработке: %d", len(new_items))
+            news_count += len(new_items)
+            logger.info("Новых публикаций по %s к обработке: %d", secname, len(new_items))
 
-        digest_text, model_used = generate_digest(cfg["llm"], sections_order, new_items)
-        date_str = datetime.now().strftime("%Y-%m-%d")
-        prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
-        subject = f"{prefix} {date_str}"
-        digest_html = build_digest_html(subject, digest_text, len(new_items))
+            digest_sec_text, model_used = generate_digest(cfg["llm"], new_items)
+            digest_text += f'## [{secname}]({new_items[0]['section_url']}) \n{digest_sec_text}\n'
 
         print("\n" + "=" * 60)
-        print(subject)
-        print("=" * 60)
         print(digest_text)
         print("=" * 60 + "\n")
 
+        date_str = datetime.now().strftime("%d.%m.%Y")
+        prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
+        subject = f"{prefix} {date_str}"
+        digest_html = build_digest_html(subject, digest_text, news_count)
+
         email_sent = 0
-        if not dry_run:
+        if news_count and not dry_run:
             send_email(cfg["email"], subject, digest_text, digest_html)
             if cfg.get("email", {}).get("enabled", False):
                 email_sent = 1
-                logger.info("Письмо отправлено получателям: %s", ", ".join(cfg["email"].get("recipients") or []))
-                for item in new_items:
-                    conn.execute(
-                        "UPDATE news_items SET sent_in_digest = 1 WHERE news_hash = ?",
-                        (item["hash"],),
-                    )
-                conn.commit()
+                recipients = re.findall(r'[^,;\s]+', cfg["email"].get("recipients"))
+                logger.info("Письмо отправлено получателям: %s", recipients)
 
         finished_at = datetime.now(timezone.utc).isoformat()
         conn.execute(
@@ -562,10 +537,10 @@ def run(config_path: str, dry_run: bool = False) -> None:
             SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = 'SUCCESS'
             WHERE id = ?
             """,
-            (finished_at, model_used, len(new_items), email_sent, run_id),
+            (finished_at, model_used, news_count, email_sent, digest_id),
         )
         conn.commit()
-        logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", run_id, len(new_items), email_sent)
+        logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", digest_id, news_count, email_sent)
 
     except Exception as exc:
         logger.exception("Ошибка выполнения дайджеста: %s", exc)
@@ -576,9 +551,49 @@ def run(config_path: str, dry_run: bool = False) -> None:
             SET finished_at = ?, status = 'ERROR', error_message = ?
             WHERE id = ?
             """,
-            (finished_at, str(exc)[:2000], run_id),
+            (finished_at, str(exc)[:2000], digest_id),
         )
         conn.commit()
+        conn.execute(
+            """
+            UPDATE news_items
+            SET digest_id = null
+            WHERE digest_id = ?
+            """,
+            (digest_id,),
+        )
+        conn.commit()
+        raise
+    finally:
+        conn.close()
+
+
+def parse_news(cfg: list, dry_run: bool) -> None:
+    try:
+        conn: sqlite3.Connection = init_db(cfg["storage"]["db_path"])
+        headers = {
+            "User-Agent": "Mozilla/5.0 (compatible; SmevNewsDigestBot/1.0)"
+        }
+        timeout = float(cfg.get("request_timeout_sec", 20))
+        max_pages = int(cfg.get("max_pages_per_section", 3))
+        sections = sorted(cfg["sections"], key=itemgetter('name', 'priority'))
+
+        grp = ''
+        cnt = 0
+        with httpx.Client(headers=headers, timeout=timeout, follow_redirects=True) as client:
+            for sec in sections:
+                if grp != sec["name"]:
+                    grp = sec["name"]
+                items = fetch_section_news(client, sec["name"], sec["url"], max_pages)
+                cnt += len(items)
+                logger.info("Раздел '%s': найдено ссылок %d", sec["desc"], len(items))
+                if items and not dry_run:
+                    save_news(conn, items)
+
+        logger.info("Новых публикаций: %d", cnt)
+
+    except Exception as exc:
+        logger.exception("Ошибка сбора новостей: %s", exc)
         raise
     finally:
         conn.close()
@@ -593,4 +608,10 @@ if __name__ == "__main__":
         help="Не записывать в БД и не отправлять письма (вывести дайджест в консоль)",
     )
     args = parser.parse_args()
-    run(args.config, dry_run=args.dry_run)
+
+    cfg = load_config(args.config)
+    logger.info("Старт запуска (dry_run=%s, config=%s)", args.dry_run, args.config)
+
+    parse_news(cfg, dry_run=args.dry_run)
+
+    send_digest(cfg, dry_run=args.dry_run)
