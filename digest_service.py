@@ -1,6 +1,7 @@
 import argparse
 import hashlib
 import html
+import markdown
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -296,108 +297,47 @@ def _format_inline_html(text: str) -> str:
 
 def build_digest_html(subject: str, digest_markdown: str, new_items_count: int) -> str:
     """Собирает HTML-версию письма с inline-стилями для почтовых клиентов."""
-    blocks_html: list[str] = []
-    list_items: list[str] = []
-
-    def _flush_list() -> None:
-        nonlocal list_items
-        if list_items:
-            items_joined = "".join(
-                f'<li style="margin:0 0 6px 0;line-height:1.5;">{item}</li>'
-                for item in list_items
-            )
-            blocks_html.append(
-                f'<ul style="margin:8px 0 14px 0;padding-left:20px;color:#1f2937;">{items_joined}</ul>'
-            )
-            list_items = []
-
-    for raw_line in digest_markdown.splitlines():
-        line = raw_line.strip()
-        if not line:
-            _flush_list()
-            continue
-
-        if line in {"---", "***", "___"}:
-            _flush_list()
-            blocks_html.append(
-                '<hr style="border:none;border-top:1px solid #e5e7eb;margin:18px 0;">'
-            )
-            continue
-
-        heading_match = re.match(r"^(#{1,4})\s+(.+)$", line)
-        if heading_match:
-            _flush_list()
-            level = len(heading_match.group(1))
-            heading_text = _format_inline_html(heading_match.group(2))
-            if level <= 2:
-                blocks_html.append(
-                    f'<h2 style="margin:20px 0 10px 0;padding:8px 12px;background:#f3f6fb;'
-                    f'border-left:4px solid #0b57d0;color:#111827;font-size:16px;'
-                    f'line-height:1.35;border-radius:0 4px 4px 0;">{heading_text}</h2>'
-                )
-            else:
-                blocks_html.append(
-                    f'<h3 style="margin:14px 0 6px 0;color:#111827;font-size:14px;'
-                    f'line-height:1.4;">{heading_text}</h3>'
-                )
-            continue
-
-        bullet_match = re.match(r"^[-*+]\s+(.+)$", line)
-        if bullet_match:
-            list_items.append(_format_inline_html(bullet_match.group(1)))
-            continue
-
-        _flush_list()
-        is_empty_notice = "новых публикаций нет" in line.lower()
-        p_style = (
-            "margin:6px 0 14px 0;color:#6b7280;font-style:italic;font-size:14px;line-height:1.5;"
-            if is_empty_notice
-            else "margin:6px 0 12px 0;color:#1f2937;font-size:14px;line-height:1.55;"
-        )
-        blocks_html.append(f'<p style="{p_style}">{_format_inline_html(line)}</p>')
-
-    _flush_list()
-    body_content = "\n".join(blocks_html) if blocks_html else (
-        '<p style="margin:0;color:#6b7280;font-size:14px;">Нет данных для отображения.</p>'
+    body_content = markdown.markdown(
+        digest_markdown,
+        extensions=["fenced_code", "tables", "nl2br"],
     )
-
     safe_subject = html.escape(subject)
     return f"""<!DOCTYPE html>
-<html lang="ru">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{safe_subject}</title>
-</head>
-<body style="margin:0;padding:0;background-color:#f4f6f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
-  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f4f6f9;padding:24px 12px;">
-    <tr>
-      <td align="center">
-        <table role="presentation" width="680" cellspacing="0" cellpadding="0" style="max-width:680px;width:100%;background-color:#ffffff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;">
-          <tr>
-            <td style="background-color:#1e3a8a;padding:18px 24px;color:#ffffff;">
-              <div style="font-size:17px;font-weight:700;line-height:1.35;">{safe_subject}</div>
-              <div style="font-size:12px;color:#dbeafe;margin-top:4px;">
-                Новых публикаций за период: {new_items_count} · Источник: info.gosuslugi.ru/news/
-              </div>
-            </td>
-          </tr>
-          <tr>
-            <td style="padding:20px 24px;">
-              {body_content}
-            </td>
-          </tr>
-          <tr>
-            <td style="background-color:#f9fafb;padding:12px 24px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
-              Автоматическая рассылка дайджеста новостей ЕСКС (СМЭВ 3, ЕИП НСУД, ЕСНСИ, СМЭВ 4)
-            </td>
-          </tr>
-        </table>
-      </td>
-    </tr>
-  </table>
-</body>
-</html>"""
+    <html lang="ru">
+    <head>
+      <meta charset="UTF-8">
+      <meta name="viewport" content="width=device-width, initial-scale=1.0">
+      <title>{safe_subject}</title>
+    </head>
+    <body style="margin:0;padding:0;background-color:#f4f6f9;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;">
+      <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="background-color:#f4f6f9;padding:24px 12px;">
+        <tr>
+          <td align="center">
+            <table role="presentation" width="680" cellspacing="0" cellpadding="0" style="max-width:680px;width:100%;background-color:#ffffff;border:1px solid #e5e7eb;border-radius:8px;overflow:hidden;">
+              <tr>
+                <td style="background-color:#1e3a8a;padding:18px 24px;color:#ffffff;">
+                  <div style="font-size:17px;font-weight:700;line-height:1.35;">{safe_subject}</div>
+                  <div style="font-size:12px;color:#dbeafe;margin-top:4px;">
+                    Новых публикаций за период: {new_items_count} · Источник: info.gosuslugi.ru/news/
+                  </div>
+                </td>
+              </tr>
+              <tr>
+                <td style="padding:20px 24px;">
+                  {body_content}
+                </td>
+              </tr>
+              <tr>
+                <td style="background-color:#f9fafb;padding:12px 24px;border-top:1px solid #e5e7eb;font-size:12px;color:#6b7280;">
+                  Автоматическая рассылка дайджеста новостей ЕСКС (СМЭВ 3, ЕИП НСУД, ЕСНСИ, СМЭВ 4)
+                </td>
+              </tr>
+            </table>
+          </td>
+        </tr>
+      </table>
+    </body>
+    </html>"""
 
 
 def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) -> None:
