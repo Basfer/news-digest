@@ -87,6 +87,7 @@ def init_db(db_path: str) -> sqlite3.Connection:
             new_items_count INTEGER NOT NULL DEFAULT 0,
             email_sent INTEGER NOT NULL DEFAULT 0,
             status TEXT NOT NULL,
+            digest_text TEXT,
             error_message TEXT
         )
         """
@@ -345,7 +346,7 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
         logger.info("Отправка email отключена в конфиге (email.enabled: false).")
         return
 
-    recipients = re.findall(r'[^,;\s]+', cfg_email.get("recipients"))
+    recipients = re.findall(r'[^,;\s]+', cfg_email.get("recipients" + ('_debug' if args.debug else '')))
     if not recipients:
         raise RuntimeError("Список получателей email.recipients пуст.")
 
@@ -371,6 +372,8 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
             server.login(username, password)
         server.sendmail(sender, recipients, msg.as_string())
 
+    if cfg_email.get("enabled", False):
+        logger.info("Письмо отправлено получателям: %s", recipients)
 
 def save_news(conn, items):
     now_iso = datetime.now(timezone.utc).isoformat()
@@ -410,7 +413,8 @@ def load_config(config_path: str) -> list:
 def news_for_digest(conn, secname, digest_id):
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
-    cur.execute("UPDATE news_items SET digest_id = ? WHERE digest_id is null AND category = 'ЕСКС' AND section_name = ?"
+    cur.execute("UPDATE news_items SET digest_id = ? WHERE digest_id is null or digest_id = '' "
+                "AND category = 'ЕСКС' AND section_name = ?"
                 "RETURNING section_name,section_url,title,summary_raw,first_seen_at",
                 (digest_id,secname))
     return [dict(row) for row in cur.fetchall()]
@@ -465,19 +469,16 @@ def send_digest(cfg: list, dry_run: bool = False) -> None:
         email_sent = 0
         if news_count and not dry_run:
             send_email(cfg["email"], subject, digest_text, digest_html)
-            if cfg.get("email", {}).get("enabled", False):
-                email_sent = 1
-                recipients = re.findall(r'[^,;\s]+', cfg["email"].get("recipients"))
-                logger.info("Письмо отправлено получателям: %s", recipients)
+            email_sent = 1
 
         finished_at = datetime.now(timezone.utc).isoformat()
         conn.execute(
             """
             UPDATE digest_runs
-            SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = 'SUCCESS'
+            SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = 'SUCCESS', digest_text = ?
             WHERE id = ?
             """,
-            (finished_at, model_used, news_count, email_sent, digest_id),
+            (finished_at, model_used, news_count, email_sent, digest_text, digest_id),
         )
         conn.commit()
         logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", digest_id, news_count, email_sent)
@@ -541,17 +542,33 @@ def parse_news(cfg: list, dry_run: bool) -> None:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Еженедельный дайджест новостей info.gosuslugi.ru")
-    parser.add_argument("--config", default="config.yaml", help="Путь к файлу конфигурации")
+    parser.add_argument("-c","--config", default="config.yaml", help="Путь к файлу конфигурации")
     parser.add_argument(
-        "--dry-run",
+        "-d","--dry-run",
         action="store_true",
         help="Не записывать в БД и не отправлять письма (вывести дайджест в консоль)",
+    )
+    parser.add_argument(
+        "-p","--parse",
+        action="store_true",
+        help="Выполнить сбор свежих новостей и записать в БД",
+    )
+    parser.add_argument(
+        "-s","--send",
+        action="store_true",
+        help="Отправить рассылку свежих новостей (из БД)",
+    )
+    parser.add_argument(
+        "--debug",
+        action="store_true",
+        help="Режим отладкиЖ не отправлять рассылку реальным подписчикам",
     )
     args = parser.parse_args()
 
     cfg = load_config(args.config)
     logger.info("Старт запуска (dry_run=%s, config=%s)", args.dry_run, args.config)
 
-    parse_news(cfg, dry_run=args.dry_run)
-
-    send_digest(cfg, dry_run=args.dry_run)
+    if args.parse:
+        parse_news(cfg, dry_run=args.dry_run)
+    if args.send:
+        send_digest(cfg, dry_run=args.dry_run)

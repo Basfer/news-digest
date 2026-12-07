@@ -80,6 +80,7 @@ email:
   password: "$SMTP_PASSWORD"
   sender: "$MAIL_SENDER"
   recipients: "$MAIL_RECIPIENTS"
+  recipients_debug: "$MAIL_RECIPIENTS_DEBUG"
   subject_prefix: "[Дайджест ЕСКС]"
 
 logging:
