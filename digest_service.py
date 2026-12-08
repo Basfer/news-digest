@@ -9,7 +9,7 @@ import os
 import re
 import smtplib
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timezone, date
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
@@ -24,6 +24,30 @@ from dotenv import load_dotenv
 from operator import itemgetter
 
 from yaml import full_load
+
+
+MONTHS_RU = {
+    "января": 1, "январь": 1,
+    "февраля": 2, "февраль": 2,
+    "марта": 3, "март": 3,
+    "апреля": 4, "апрель": 4,
+    "мая": 5, "май": 5,
+    "июня": 6, "июнь": 6,
+    "июля": 7, "июль": 7,
+    "августа": 8, "август": 8,
+    "сентября": 9, "сентябрь": 9,
+    "октября": 10, "октябрь": 10,
+    "ноября": 11, "ноябрь": 11,
+    "декабря": 12, "декабрь": 12,
+}
+
+
+def ru_date_to_iso(text: str) -> str:
+    day_str, month_str, year_str = text.strip().lower().split()
+    month = MONTHS_RU[month_str]
+    dt = date(int(year_str), month, int(day_str))
+    return dt.isoformat()  # 'YYYY-MM-DD'
+
 
 logger = logging.getLogger("smev_digest")
 
@@ -102,6 +126,7 @@ def init_db(db_path: str) -> sqlite3.Connection:
             title TEXT NOT NULL,
             summary_raw TEXT,
             url TEXT,
+            newsdate TEXT,
             first_seen_at TEXT NOT NULL,
             digest_id INTEGER,
             CONSTRAINT NEWS_ITEMS_PK PRIMARY KEY (news_hash),
@@ -146,7 +171,7 @@ def extract_news_from_html(html: str) -> list[dict]:
             {
                 "id": item_id,
                 "title": title_el.get_text(strip=True) if title_el else "",
-                "date": date_el.get_text(strip=True) if date_el else "",
+                "date": ru_date_to_iso(date_el.get_text(strip=True)) if date_el else "",
                 "url": links[0]["href"].strip() if links else "",
                 "snippet": txt_el.get_text(" ", strip=True) if txt_el else "",
                 "attachments": attachments,
@@ -179,6 +204,7 @@ def fetch_section_news(client: httpx.Client, section_name: str, section_url: str
                     "section_url": url.split('?', 1)[0],
                     "title": item["title"],
                     "id": item["id"],
+                    "date": item["date"],
                     "snippet": item["snippet"],
                 }
             )
@@ -387,8 +413,8 @@ def save_news(conn, items):
             conn.execute(
                 """
                 INSERT INTO news_items
-                (news_hash, category, section_name, section_url, title, summary_raw, first_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                (news_hash, category, section_name, section_url, title, summary_raw, newsdate, first_seen_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     h,
@@ -397,7 +423,8 @@ def save_news(conn, items):
                     item["section_url"],
                     item["title"],
                     item["snippet"],
-                    now_iso,
+                    item["date"],
+                    now_iso
                 ),
             )
     conn.commit()
@@ -410,18 +437,25 @@ def load_config(config_path: str) -> list:
     return cfg
 
 
-def news_for_digest(conn, secname, digest_id):
+def news_for_digest(conn, secname, digest_id, dtfrom: str = '', dtto: str = ''):
     conn.row_factory = sqlite3.Row
     cur = conn.cursor()
-    cur.execute("UPDATE news_items SET digest_id = ? WHERE digest_id is null or digest_id = '' "
-                "AND category = 'ЕСКС' AND section_name = ?"
-                "RETURNING section_name,section_url,title,summary_raw,first_seen_at",
-                (digest_id,secname))
+    cur.execute("UPDATE news_items SET digest_id = ? WHERE (digest_id is null or digest_id = '') " +
+                "AND category = 'ЕСКС' AND section_name = ? and newsdate >= ?" +
+                ("and newsdate <= ?" if dtto else "") +
+                "RETURNING section_name,section_url,title,summary_raw,first_seen_at,newsdate",
+                (digest_id,secname, dtfrom)+((dtto,) if dtto else ()))
     return [dict(row) for row in cur.fetchall()]
 
 
-def send_digest(cfg: list, dry_run: bool = False) -> None:
+def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = '') -> None:
+    dtfrom = '' if dtfrom is None else dtfrom.strip()
+    dtto = '' if dtto is None else dtto.strip()
     try:
+        if dtfrom:
+            dtfrom = datetime.strptime(dtfrom, "%d.%m.%Y").date().isoformat()
+        if dtto:
+            dtto = datetime.strptime(dtto, "%d.%m.%Y").date().isoformat()
         conn: sqlite3.Connection = init_db(cfg["storage"]["db_path"])
         conn.row_factory = sqlite3.Row
         started_at = datetime.now(timezone.utc).isoformat()
@@ -448,7 +482,7 @@ def send_digest(cfg: list, dry_run: bool = False) -> None:
         digest_text = ''
         news_count = 0
         for secname in sections_order:
-            new_items = news_for_digest(conn, secname, digest_id)
+            new_items = news_for_digest(conn, secname, digest_id, dtfrom, dtto)
             if not new_items: continue
 
             news_count += len(new_items)
@@ -561,7 +595,15 @@ if __name__ == "__main__":
     parser.add_argument(
         "--debug",
         action="store_true",
-        help="Режим отладкиЖ не отправлять рассылку реальным подписчикам",
+        help="Режим отладки: не отправлять рассылку реальным подписчикам",
+    )
+    parser.add_argument(
+        "-F", "--date-from",
+        help="Отправлять новости начиная с указанной даты (в формате 25.10.2026)",
+    )
+    parser.add_argument(
+        "-T", "--date-to",
+        help="Отправлять новости не позднее указанной даты (в формате 31.10.2026)",
     )
     args = parser.parse_args()
 
@@ -571,4 +613,4 @@ if __name__ == "__main__":
     if args.parse:
         parse_news(cfg, dry_run=args.dry_run)
     if args.send:
-        send_digest(cfg, dry_run=args.dry_run)
+        send_digest(cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to)
