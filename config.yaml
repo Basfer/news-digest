@@ -81,7 +81,7 @@ email:
   sender: "$MAIL_SENDER"
   recipients: "$MAIL_RECIPIENTS"
   recipients_debug: "$MAIL_RECIPIENTS_DEBUG"
-  subject_prefix: "[Дайджест ЕСКС]"
+  subject_prefix: "Дайджест новостей ЕСКС"
 
 logging:
   level: "DEBUG"

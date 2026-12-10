@@ -491,19 +491,45 @@ def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = 
             digest_sec_text, model_used = generate_digest(cfg["llm"], new_items)
             digest_text += f'## [{secname}]({new_items[0]['section_url']}) \n{digest_sec_text}\n'
 
-        print("\n" + "=" * 60)
-        print(digest_text)
-        print("=" * 60 + "\n")
-
-        date_str = datetime.now().strftime("%d.%m.%Y")
-        prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
-        subject = f"{prefix} {date_str}"
-        digest_html = build_digest_html(subject, digest_text, news_count)
-
         email_sent = 0
-        if news_count and not dry_run:
-            send_email(cfg["email"], subject, digest_text, digest_html)
-            email_sent = 1
+        if news_count:
+            if dtfrom:
+                dtfrom = date.fromisoformat(dtfrom)
+            else:
+                res = conn.execute(
+                    "SELECT finished_at FROM digest_runs WHERE status = 'SUCCESS' order by finished_at desc LIMIT 1"
+                ).fetchone()
+                if res:
+                    dtfrom = datetime.fromisoformat(res[0].strip()).date()
+            if not dtfrom:
+                res = conn.execute(
+                    "SELECT newsdate FROM news_items WHERE digest_id=? AND category = 'ЕСКС' order by newsdate LIMIT 1"
+                ).fetchone()
+                if res:
+                    dtfrom = datetime.fromisoformat(res[0].strip()).date()
+            if not dtfrom:
+                dtfrom = date.today()
+            dtfrom = dtfrom.strftime("%d.%m.%Y")
+
+            if dtto:
+                dtto = date.fromisoformat(dtto)
+            else:
+                dtto = date.today()
+            dtto = dtto.strftime("%d.%m.%Y")
+
+            prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
+            subject = f"{prefix} за период с {dtfrom} по {dtto}"
+
+            print("\n" + "=" * 60)
+            print(subject)
+            print("=" * 60 + "\n")
+            print(digest_text)
+            print("=" * 60 + "\n")
+            digest_html = build_digest_html(subject, digest_text, news_count)
+
+            if not dry_run:
+                send_email(cfg["email"], subject, digest_text, digest_html)
+                email_sent = 1
 
         finished_at = datetime.now(timezone.utc).isoformat()
         conn.execute(
@@ -593,9 +619,9 @@ if __name__ == "__main__":
         help="Отправить рассылку свежих новостей (из БД)",
     )
     parser.add_argument(
-        "--debug",
+        "-D","--debug",
         action="store_true",
-        help="Режим отладки: не отправлять рассылку реальным подписчикам",
+        help="Режим отладки: отправлять рассылку только разработчику, а не реальным подписчикам",
     )
     parser.add_argument(
         "-F", "--date-from",
