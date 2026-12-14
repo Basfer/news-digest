@@ -448,7 +448,7 @@ def news_for_digest(conn, secname, digest_id, dtfrom: str = '', dtto: str = ''):
     return [dict(row) for row in cur.fetchall()]
 
 
-def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = '') -> None:
+def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = '', debug: bool = False) -> None:
     dtfrom = '' if dtfrom is None else dtfrom.strip()
     dtto = '' if dtto is None else dtto.strip()
     try:
@@ -535,10 +535,10 @@ def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = 
         conn.execute(
             """
             UPDATE digest_runs
-            SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = 'SUCCESS', digest_text = ?
+            SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = ?, digest_text = ?
             WHERE id = ?
             """,
-            (finished_at, model_used, news_count, email_sent, digest_text, digest_id),
+            (finished_at, model_used, news_count, email_sent, 'SUCCESS-DEBUG' if debug else 'SUCCESS', digest_text, digest_id),
         )
         conn.commit()
         logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", digest_id, news_count, email_sent)
@@ -639,4 +639,4 @@ if __name__ == "__main__":
     if args.parse:
         parse_news(cfg, dry_run=args.dry_run)
     if args.send:
-        send_digest(cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to)
+        send_digest(cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to, debug=args.debug)
