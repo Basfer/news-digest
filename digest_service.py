@@ -16,7 +16,6 @@ from pathlib import Path
 import httpx
 import yaml
 from bs4 import BeautifulSoup
-from click import group
 from dotenv import load_dotenv
 
 from operator import itemgetter
@@ -371,6 +370,9 @@ def send_digest(storage, cfg: list, dry_run: bool = False, dtfrom: str = '', dtt
     dtto = '' if dtto is None else dtto.strip()
     email_sent = 0
     news_count = 0
+    model_used = ''
+    digest_id: int | None = None
+    digest_text = ''
     try:
         if dtfrom:
             dtfrom = datetime.strptime(dtfrom, "%d.%m.%Y").date().isoformat()
@@ -386,7 +388,6 @@ def send_digest(storage, cfg: list, dry_run: bool = False, dtfrom: str = '', dtt
         digest_id = storage.start_run(started_at, provider, model_used)
 
         sections_order = set([s["name"] for s in cfg['sections']])
-        digest_text = ''
         for secname in sorted(sections_order):
             new_items = storage.news_for_digest(secname, digest_id, dtfrom, dtto)
             if not new_items: continue
@@ -430,20 +431,23 @@ def send_digest(storage, cfg: list, dry_run: bool = False, dtfrom: str = '', dtt
 
     except Exception as exc:
         logger.exception("Ошибка выполнения дайджеста: %s", exc)
-        finished_at = datetime.now(timezone.utc).isoformat()
-        storage.finish_run(
-            digest_id=digest_id,
-            finished_at=finished_at,
-            model=model_used,
-            new_items_count=news_count,
-            email_sent=email_sent,
-            status='ERROR',
-            digest_text=digest_text,
-            error_message=str(exc)[:2000]
-        )
+        if digest_id is not None:
+            # ошибка могла случиться до создания записи о запуске (например, неверный формат дат)
+            finished_at = datetime.now(timezone.utc).isoformat()
+            try:
+                storage.finish_run(
+                    digest_id=digest_id,
+                    finished_at=finished_at,
+                    model=model_used,
+                    new_items_count=news_count,
+                    email_sent=email_sent,
+                    status='ERROR',
+                    digest_text=digest_text,
+                    error_message=str(exc)[:2000]
+                )
+            except Exception:
+                logger.exception("Не удалось записать статус ERROR для запуска #%s", digest_id)
         raise
-    finally:
-        storage.close()
 
 
 def parse_news(storage, cfg: list, dry_run: bool) -> None:
@@ -479,8 +483,6 @@ def parse_news(storage, cfg: list, dry_run: bool) -> None:
     except Exception as exc:
         logger.exception("Ошибка сбора новостей: %s", exc)
         raise
-    finally:
-        storage.close()
 
 
 if __name__ == "__main__":
@@ -522,7 +524,12 @@ if __name__ == "__main__":
 
     storage = create_storage(cfg["storage"])
 
-    if args.parse:
-        parse_news(storage, cfg, dry_run=args.dry_run)
-    if args.send:
-        send_digest(storage, cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to, debug=args.debug)
+    # соединение с хранилищем закрывается один раз — после всех этапов,
+    # чтобы этапы --parse и --send могли выполняться в одном запуске
+    try:
+        if args.parse:
+            parse_news(storage, cfg, dry_run=args.dry_run)
+        if args.send:
+            send_digest(storage, cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to, debug=args.debug)
+    finally:
+        storage.close()

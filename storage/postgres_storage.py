@@ -1,7 +1,7 @@
 import os
 import psycopg
 from psycopg.rows import dict_row
-from datetime import date, datetime
+from datetime import date, timezone
 
 from storage.base import BaseStorage
 
@@ -110,11 +110,21 @@ class PostgresStorage(BaseStorage):
         self.conn.commit()
 
     def news_for_digest(self, secname: str, digest_id: int, dtfrom: str = '', dtto: str = '') -> list:
-        cur = self.conn.execute("UPDATE news_items SET digest_id = %s WHERE (digest_id is null) " +
-                                "AND category = 'ЕСКС' AND section_name = %s and newsdate >= %s " +
-                                ("and newsdate <= %s " if dtto else "") +
-                                "RETURNING section_name,section_url,title,summary_raw,first_seen_at,newsdate",
-                                (digest_id, secname, dtfrom) + ((dtto,) if dtto else ()))
+        # условия по датам добавляются только при непустых границах:
+        # PostgreSQL не может сравнить TIMESTAMPTZ с пустой строкой
+        where = "(digest_id is null) AND category = 'ЕСКС' AND section_name = %s"
+        params: list = [digest_id, secname]
+        if dtfrom:
+            where += " and newsdate >= %s"
+            params.append(dtfrom)
+        if dtto:
+            where += " and newsdate <= %s"
+            params.append(dtto)
+        cur = self.conn.execute(
+            "UPDATE news_items SET digest_id = %s WHERE " + where +
+            " RETURNING section_name,section_url,title,summary_raw,first_seen_at,newsdate",
+            params,
+        )
         return [dict(row) for row in cur.fetchall()]
 
     def get_dtfrom(self, digest_id: int, dtfrom: str = '') -> date:
@@ -125,14 +135,15 @@ class PostgresStorage(BaseStorage):
                 "SELECT finished_at FROM digest_runs WHERE status = 'SUCCESS' order by finished_at desc LIMIT 1"
             ).fetchone()
             if res:
-                dtfrom = datetime.fromisoformat(res[0].strip()).date()
+                # psycopg возвращает словари (dict_row) с объектами datetime; дата берётся в UTC, как в SQLite
+                dtfrom = res['finished_at'].astimezone(timezone.utc).date()
         if not dtfrom:
             res = self.conn.execute(
                 "SELECT newsdate FROM news_items WHERE digest_id=%s AND category = 'ЕСКС' order by newsdate LIMIT 1",
                     (digest_id,)
             ).fetchone()
             if res:
-                dtfrom = datetime.fromisoformat(res[0].strip()).date()
+                dtfrom = res['newsdate'].date()
         if not dtfrom:
             dtfrom = date.today()
         dtfrom = dtfrom.strftime("%d.%m.%Y")
@@ -141,6 +152,10 @@ class PostgresStorage(BaseStorage):
 
     def finish_run(self, digest_id: int, finished_at: str, model: str, new_items_count: int, email_sent: int,
                    status: str, digest_text: str='', error_message: str='') -> None:
+        if error_message:
+            # ошибочный SQL-запрос мог оставить транзакцию в состоянии aborted:
+            # без rollback статус запуска записать не удастся
+            self.conn.rollback()
         self.conn.execute(
             """
             UPDATE digest_runs
