@@ -52,7 +52,18 @@ max_pages_per_section: 1
 request_timeout_sec: 30
 
 storage:
-  db_path: "./news_digest.db"
+  backend: "postgres"
+
+  sqlite:
+    db_path: "./news_digest.db"
+
+  postgres:
+    host: "$POSTGRES_HOST"
+    port: $POSTGRES_PORT
+    dbname: "$POSTGRES_DB"
+    user: "$POSTGRES_USER"
+    password: "$POSTGRES_PASSWORD"
+    sslmode: "prefer"
 
 llm:
   # Выбор провайдера: "ollama" или "cloud"

@@ -8,12 +8,10 @@ from logging.handlers import RotatingFileHandler
 import os
 import re
 import smtplib
-import sqlite3
 from datetime import datetime, timezone, date
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from pathlib import Path
-from urllib.parse import parse_qs, urljoin, urlparse
 
 import httpx
 import yaml
@@ -23,7 +21,7 @@ from dotenv import load_dotenv
 
 from operator import itemgetter
 
-from yaml import full_load
+from storage import create_storage
 
 
 MONTHS_RU = {
@@ -97,49 +95,8 @@ def setup_logging(cfg_logging: dict | None) -> None:
     logger.addHandler(file_handler)
 
 
-def init_db(db_path: str) -> sqlite3.Connection:
-    Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(db_path, autocommit=True)
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS digest_runs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            started_at TEXT NOT NULL,
-            finished_at TEXT,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            new_items_count INTEGER NOT NULL DEFAULT 0,
-            email_sent INTEGER NOT NULL DEFAULT 0,
-            status TEXT NOT NULL,
-            digest_text TEXT,
-            error_message TEXT
-        )
-        """
-    )
-    conn.execute(
-        """
-        CREATE TABLE IF NOT EXISTS news_items (
-            news_hash TEXT NOT NULL,
-            category TEXT NOT NULL,
-            section_name TEXT,
-            section_url TEXT,
-            title TEXT NOT NULL,
-            summary_raw TEXT,
-            url TEXT,
-            newsdate TEXT,
-            first_seen_at TEXT NOT NULL,
-            digest_id INTEGER,
-            CONSTRAINT NEWS_ITEMS_PK PRIMARY KEY (news_hash),
-            CONSTRAINT news_items_digest_runs_FK FOREIGN KEY (digest_id) REFERENCES digest_runs(id) ON DELETE SET NULL ON UPDATE CASCADE
-        )
-        """
-    )
-    conn.commit()
-    return conn
-
-
-def make_news_hash(section_name: str, url: str, title: str) -> str:
-    raw = f"{section_name.strip()}|{url.strip()}|{title.strip()}".encode("utf-8")
+def make_news_hash(section_name: str, id: str, title: str) -> str:
+    raw = f"{section_name.strip()}|{id.strip()}|{title.strip()}".encode("utf-8")
     return hashlib.sha256(raw).hexdigest()
 
 
@@ -264,7 +221,7 @@ def call_cloud_llm(cfg_cloud: dict, temperature: float, prompt: str) -> str:
 def generate_digest(cfg_llm: dict, new_items: list[dict]) -> tuple[str, str]:
     provider = cfg_llm["provider"].strip().lower()
     temperature = float(cfg_llm.get("temperature", 0.1))
-    user_payload = json.dumps(new_items, ensure_ascii=False, indent=2)
+    user_payload = json.dumps(new_items, ensure_ascii=False, indent=2, default=str)
     prompt = ("Сформируй краткий дайджест по новым публикациям (JSON):\n" + user_payload)
 
     if provider == "ollama":
@@ -401,34 +358,6 @@ def send_email(cfg_email: dict, subject: str, body_text: str, body_html: str) ->
     if cfg_email.get("enabled", False):
         logger.info("Письмо отправлено получателям: %s", recipients)
 
-def save_news(conn, items):
-    now_iso = datetime.now(timezone.utc).isoformat()
-    for item in items:
-        h = make_news_hash(item["section"], item["id"], item["title"])
-        res = conn.execute(
-            "SELECT 1 FROM news_items WHERE news_hash = ?", (h,)
-        ).fetchone()
-        if res is None:
-            item["hash"] = h
-            conn.execute(
-                """
-                INSERT INTO news_items
-                (news_hash, category, section_name, section_url, title, summary_raw, newsdate, first_seen_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    h,
-                    'ЕСКС',
-                    item["section"],
-                    item["section_url"],
-                    item["title"],
-                    item["snippet"],
-                    item["date"],
-                    now_iso
-                ),
-            )
-    conn.commit()
-
 
 def load_config(config_path: str) -> list:
     load_dotenv()
@@ -437,27 +366,16 @@ def load_config(config_path: str) -> list:
     return cfg
 
 
-def news_for_digest(conn, secname, digest_id, dtfrom: str = '', dtto: str = ''):
-    conn.row_factory = sqlite3.Row
-    cur = conn.cursor()
-    cur.execute("UPDATE news_items SET digest_id = ? WHERE (digest_id is null or digest_id = '') " +
-                "AND category = 'ЕСКС' AND section_name = ? and newsdate >= ?" +
-                ("and newsdate <= ?" if dtto else "") +
-                "RETURNING section_name,section_url,title,summary_raw,first_seen_at,newsdate",
-                (digest_id,secname, dtfrom)+((dtto,) if dtto else ()))
-    return [dict(row) for row in cur.fetchall()]
-
-
-def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = '', debug: bool = False) -> None:
+def send_digest(storage, cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = '', debug: bool = False) -> None:
     dtfrom = '' if dtfrom is None else dtfrom.strip()
     dtto = '' if dtto is None else dtto.strip()
+    email_sent = 0
+    news_count = 0
     try:
         if dtfrom:
             dtfrom = datetime.strptime(dtfrom, "%d.%m.%Y").date().isoformat()
         if dtto:
             dtto = datetime.strptime(dtto, "%d.%m.%Y").date().isoformat()
-        conn: sqlite3.Connection = init_db(cfg["storage"]["db_path"])
-        conn.row_factory = sqlite3.Row
         started_at = datetime.now(timezone.utc).isoformat()
         provider = cfg["llm"]["provider"].strip().lower()
         model_used = (
@@ -465,57 +383,23 @@ def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = 
             if provider == "ollama"
             else cfg["llm"]["cloud"]["model"]
         )
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO digest_runs (started_at, provider, model, status)
-            VALUES (?, ?, ?, 'RUNNING')
-            RETURNING id
-            """,
-            (started_at, provider, model_used),
-        )
-        res = cur.fetchone()
-        digest_id = res['id']
+        digest_id = storage.start_run(started_at, provider, model_used)
 
-        now_iso = datetime.now(timezone.utc).isoformat()
         sections_order = set([s["name"] for s in cfg['sections']])
         digest_text = ''
-        news_count = 0
-        for secname in sections_order:
-            new_items = news_for_digest(conn, secname, digest_id, dtfrom, dtto)
+        for secname in sorted(sections_order):
+            new_items = storage.news_for_digest(secname, digest_id, dtfrom, dtto)
             if not new_items: continue
 
             news_count += len(new_items)
-            logger.info("Новых публикаций по %s к обработке: %d", secname, len(new_items))
+            logger.info("публикаций по %s к обработке: %d", secname, len(new_items))
 
             digest_sec_text, model_used = generate_digest(cfg["llm"], new_items)
             digest_text += f'## [{secname}]({new_items[0]['section_url']}) \n{digest_sec_text}\n'
 
-        email_sent = 0
         if news_count:
-            if dtfrom:
-                dtfrom = date.fromisoformat(dtfrom)
-            else:
-                res = conn.execute(
-                    "SELECT finished_at FROM digest_runs WHERE status = 'SUCCESS' order by finished_at desc LIMIT 1"
-                ).fetchone()
-                if res:
-                    dtfrom = datetime.fromisoformat(res[0].strip()).date()
-            if not dtfrom:
-                res = conn.execute(
-                    "SELECT newsdate FROM news_items WHERE digest_id=? AND category = 'ЕСКС' order by newsdate LIMIT 1"
-                ).fetchone()
-                if res:
-                    dtfrom = datetime.fromisoformat(res[0].strip()).date()
-            if not dtfrom:
-                dtfrom = date.today()
-            dtfrom = dtfrom.strftime("%d.%m.%Y")
-
-            if dtto:
-                dtto = date.fromisoformat(dtto)
-            else:
-                dtto = date.today()
-            dtto = dtto.strftime("%d.%m.%Y")
+            dtfrom = storage.get_dtfrom(digest_id=digest_id, dtfrom=dtfrom)
+            dtto = (date.fromisoformat(dtto) if dtto else date.today()).strftime("%d.%m.%Y")
 
             prefix = cfg.get("email", {}).get("subject_prefix", "[Дайджест новостей]")
             subject = f"{prefix} за период с {dtfrom} по {dtto}"
@@ -532,46 +416,38 @@ def send_digest(cfg: list, dry_run: bool = False, dtfrom: str = '', dtto: str = 
                 email_sent = 1
 
         finished_at = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            """
-            UPDATE digest_runs
-            SET finished_at = ?, model = ?, new_items_count = ?, email_sent = ?, status = ?, digest_text = ?
-            WHERE id = ?
-            """,
-            (finished_at, model_used, news_count, email_sent, 'SUCCESS-DEBUG' if debug else 'SUCCESS', digest_text, digest_id),
+
+        storage.finish_run(
+            digest_id=digest_id,
+            finished_at=finished_at,
+            model=model_used,
+            new_items_count=news_count,
+            email_sent=email_sent,
+            status='SUCCESS-DEBUG' if debug else 'SUCCESS',
+            digest_text=digest_text,
         )
-        conn.commit()
         logger.info("Запуск #%s завершен успешно (новых новостей: %d, email_sent=%d)", digest_id, news_count, email_sent)
 
     except Exception as exc:
         logger.exception("Ошибка выполнения дайджеста: %s", exc)
         finished_at = datetime.now(timezone.utc).isoformat()
-        conn.execute(
-            """
-            UPDATE digest_runs
-            SET finished_at = ?, status = 'ERROR', error_message = ?
-            WHERE id = ?
-            """,
-            (finished_at, str(exc)[:2000], digest_id),
+        storage.finish_run(
+            digest_id=digest_id,
+            finished_at=finished_at,
+            model=model_used,
+            new_items_count=news_count,
+            email_sent=email_sent,
+            status='ERROR',
+            digest_text=digest_text,
+            error_message=str(exc)[:2000]
         )
-        conn.commit()
-        conn.execute(
-            """
-            UPDATE news_items
-            SET digest_id = null
-            WHERE digest_id = ?
-            """,
-            (digest_id,),
-        )
-        conn.commit()
         raise
     finally:
-        conn.close()
+        storage.close()
 
 
-def parse_news(cfg: list, dry_run: bool) -> None:
+def parse_news(storage, cfg: list, dry_run: bool) -> None:
     try:
-        conn: sqlite3.Connection = init_db(cfg["storage"]["db_path"])
         headers = {
             "User-Agent": "Mozilla/5.0 (compatible; SmevNewsDigestBot/1.0)"
         }
@@ -589,7 +465,14 @@ def parse_news(cfg: list, dry_run: bool) -> None:
                 cnt += len(items)
                 logger.info("Раздел '%s': найдено ссылок %d", sec["desc"], len(items))
                 if items and not dry_run:
-                    save_news(conn, items)
+                    now_iso = datetime.now(timezone.utc).isoformat()
+                    for item in items:
+                        h = make_news_hash(item["section"], item["id"], item["title"])
+                        if not storage.news_exists(h):
+                            item["hash"] = h
+                            item["category"] = 'ЕСКС'
+                            item["first_seen_at"] = now_iso
+                            storage.save_news_item(item)
 
         logger.info("Новых публикаций: %d", cnt)
 
@@ -597,7 +480,7 @@ def parse_news(cfg: list, dry_run: bool) -> None:
         logger.exception("Ошибка сбора новостей: %s", exc)
         raise
     finally:
-        conn.close()
+        storage.close()
 
 
 if __name__ == "__main__":
@@ -634,9 +517,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
 
     cfg = load_config(args.config)
-    logger.info("Старт запуска (dry_run=%s, config=%s)", args.dry_run, args.config)
+    storage_backend = cfg.get("storage", {}).get("backend", "sqlite")
+    logger.info("Старт запуска (dry_run=%s, storage=%s, config=%s)", args.dry_run, storage_backend, args.config)
+
+    storage = create_storage(cfg["storage"])
 
     if args.parse:
-        parse_news(cfg, dry_run=args.dry_run)
+        parse_news(storage, cfg, dry_run=args.dry_run)
     if args.send:
-        send_digest(cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to, debug=args.debug)
+        send_digest(storage, cfg, dry_run=args.dry_run, dtfrom=args.date_from, dtto=args.date_to, debug=args.debug)
